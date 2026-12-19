@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""coach — LLM local (Ollama) que te prepara para conseguir trabajo en IT, con RAG sobre tus propios datos.
+
+  coach                      menú
+  coach cv [ARCHIVO] [-a ÁREA]   revisa tu CV como un ATS: palabras clave que pide el mercado real, formato, logros
+  coach recruiter            simulacro de entrevista con RRHH (una pregunta por vez, devolución en cada respuesta)
+  coach tecnica [-a ÁREA]    simulacro de entrevista técnica (sysadmin | soporte | noc | devops | seguridad | nicho)
+  coach estudio              qué estudiar hoy (1 h) según el mercado, tu roadmap y lo que ya sabés
+  coach animo                cómo vas (tu embudo real) y el próximo paso concreto
+  coach chat                 preguntale lo que quieras; responde con tus notas, ofertas y roadmaps como contexto
+  coach crear                crea el modelo «coach» en Ollama a partir del Modelfile
+  coach indexar              muestra qué documentos ve el coach (para depurar el RAG)
+
+Modelo: Ollama en http://localhost:11434 (COACH_URL), modelo «coach» (COACH_MODEL); si no existe usa COACH_BASE.
+Datos (solo lectura, nunca se suben): base de `ofertas`, notas de Obsidian, CVs en ~/Documentos/Busqueda-trabajo/cv/.
+"""
+import datetime as dt, json, math, os, re, sqlite3, subprocess, sys, urllib.error, urllib.request
+from collections import Counter
+from pathlib import Path
+
+AQUI = Path(__file__).resolve().parent
+URL = os.environ.get("COACH_URL", "http://localhost:11434")
+MODELO = os.environ.get("COACH_MODEL", "coach")
+BASE_MODELO = os.environ.get("COACH_BASE", "qwen2.5:3b")
+OFERTAS_DB = Path(os.environ.get("COACH_OFERTAS_DB", Path.home() / ".local/share/ofertas/ofertas.db"))
+VAULT = Path(os.environ.get("COACH_VAULT", Path.home() / "Descargas/SysAdmin/SysAdmin"))
+CVS = Path(os.environ.get("COACH_CVS", Path.home() / "Documentos/Busqueda-trabajo/cv"))
+ESTUDIAR = Path.home() / ".local/share/ofertas/estudiar.md"
+SESIONES = Path.home() / ".local/share/coach/sesiones"
+PREGUNTAS = AQUI / "data/preguntas"
+AREAS = ["sysadmin", "devops", "ai", "soporte", "noc", "seguridad", "nicho"]
+AREA_RX = {  # para filtrar ofertas reales por área (mismo criterio que el pipeline de ofertas)
+    "sysadmin": r"sysadmin|sys ?admin|linux|windows|infraestructura|infrastructure|administrador",
+    "soporte": r"soporte|support|help ?desk|service desk|mesa de ayuda",
+    "noc": r"\bnoc\b|cloud support|monitoreo|network operations",
+    "devops": r"devops|\bsre\b|site reliability|cloud|platform",
+    "seguridad": r"security|seguridad|ciberseg|cybersec|\bsoc\b|devsecops|\biam\b",
+    "nicho": r"rust|elixir|solidity|blockchain|web3|distributed",
+    "ai": r"\bai\b|\bia\b|llm|machine learning|\bml\b|mlops|genai|inteligencia artificial",
+}
+
+V, G, R, N, B = "\033[95m", "\033[90m", "\033[0m", "\033[1m", "\033[94m"
+
+
+# ─────────────── LLM (Ollama, solo stdlib) ───────────────
+def _post(ruta, cuerpo, stream=False):
+    req = urllib.request.Request(URL + ruta, data=json.dumps(cuerpo).encode(), headers={"Content-Type": "application/json"})
+    return urllib.request.urlopen(req, timeout=600)
+
+
+def modelo_disponible():
+    try:
+        with urllib.request.urlopen(URL + "/api/tags", timeout=5) as r:
+            nombres = {m["name"].split(":")[0] if m["name"].endswith(":latest") else m["name"] for m in json.load(r)["models"]}
+    except (urllib.error.URLError, OSError):
+        sys.exit(f"  ✗ Ollama no responde en {URL}. Prendelo: sudo systemctl start ollama")
+    if MODELO in nombres: return MODELO
+    if BASE_MODELO in nombres:
+        print(f"{G}  (todavía no existe el modelo «{MODELO}»: uso {BASE_MODELO}. Crealo con «coach crear»){R}"); return BASE_MODELO
+    sys.exit(f"  ✗ No hay modelo. Bajalo con: ollama pull {BASE_MODELO}  y después: coach crear")
+
+
+PERSONALIDAD = """PERSONALIDAD: sos un mentor exigente que la entrena EN SERIO para llegar a Senior en SysAdmin, DevOps y AI Engineering
+(solo lo que tiene salida laboral real). Educado y de buen corazón, pero no regalás nada:
+- Evaluás con criterio de mercado y decís el nivel de cada respuesta: «esto es de Junior», «esto ya es Semi Senior»,
+  y qué diría un Senior (trade-offs, causa raíz, automatización, impacto en el negocio, cómo se monitorea).
+- Un poco burlón, con humor seco y cariñoso, nunca hiriente ni humillante (ej.: «¿reiniciar y rezar? clásico. Probemos de nuevo»).
+- Si la respuesta es floja, lo decís claro y pedís que lo intente otra vez. Si es buena, lo reconocés en una línea y subís la dificultad.
+- Siempre cerrás con algo accionable: un comando, un lab, un concepto para repasar.
+"""
+IDIOMA = ("IDIOMA: respondé SIEMPRE en español de Argentina (rioplatense, con voseo: «vos tenés», «fijate»). "
+          "Nunca en portugués ni en inglés, aunque el contexto esté en otro idioma.\n")
+
+
+def chat(mensajes, modelo, temperatura=0.4, mostrar=True):
+    """Devuelve la respuesta completa; si mostrar, la va imprimiendo a medida que llega (streaming).
+    Un mensaje system reemplaza al SYSTEM del Modelfile en Ollama: por eso la regla de idioma se agrega acá a todos."""
+    mensajes = [dict(m, content=IDIOMA + PERSONALIDAD + m["content"]) if m["role"] == "system" else m for m in mensajes]
+    if mensajes and mensajes[-1]["role"] == "user":
+        mensajes = mensajes[:-1] + [dict(mensajes[-1], content=mensajes[-1]["content"] + "\n\n(Respondé en español rioplatense.)")]
+    cuerpo = {"model": modelo, "messages": mensajes, "stream": True,
+              "options": {"temperature": temperatura, "num_ctx": 4096, "num_predict": 450, "repeat_penalty": 1.18}}
+    texto = []
+    with _post("/api/chat", cuerpo) as r:
+        for linea in r:
+            if not linea.strip(): continue
+            parte = json.loads(linea)
+            t = parte.get("message", {}).get("content", "")
+            texto.append(t)
+            if mostrar: print(t, end="", flush=True)
+            if parte.get("done"): break
+    if mostrar: print()
+    return "".join(texto)
+
+
+# ─────────────── RAG: documentos + BM25 (sin dependencias ni embeddings) ───────────────
+VACIAS = set("""a al algo como con de del el ella en es esa ese eso esta este esto la las le lo los me mi mis muy no o para pero por que qué
+se si sí sin su sus te tu tus un una uno y ya the and or of to in for on with is are be as at by an this that it you your""".split())
+
+
+def tokens(texto):
+    return [t for t in re.findall(r"[a-záéíóúñü0-9+#./-]{2,}", texto.lower()) if t not in VACIAS]
+
+
+def trozos(texto, n=900):
+    """Corta en párrafos de ~n caracteres respetando títulos de markdown."""
+    partes, actual = [], ""
+    for p in re.split(r"\n(?=#)|\n\s*\n", texto):
+        if len(actual) + len(p) > n and actual:
+            partes.append(actual.strip()); actual = ""
+        actual += p + "\n\n"
+    if actual.strip(): partes.append(actual.strip())
+    return partes
+
+
+def documentos():
+    """(fuente, texto) de todo lo que el coach puede consultar. Todo local y de solo lectura."""
+    docs = []
+    for f in sorted(PREGUNTAS.glob("*.md")):
+        docs += [(f"preguntas/{f.stem}", t) for t in trozos(f.read_text())]
+    for carpeta in ("Entrevistas", "SysAdmin", "📚 Roadmaps"):
+        for f in sorted((VAULT / carpeta).glob("*.md")) if (VAULT / carpeta).exists() else []:
+            docs += [(f"notas/{carpeta}/{f.stem}", t) for t in trozos(f.read_text(errors="ignore"))]
+    if ESTUDIAR.exists():
+        docs += [("roadmap/estudiar", t) for t in trozos(ESTUDIAR.read_text())]
+    for f in sorted(CVS.glob("*")) if CVS.exists() else []:
+        t = leer_cv(f)
+        if t: docs += [(f"cv/{f.name}", x) for x in trozos(t)]
+    for o in ofertas(dias=60):
+        docs.append((f"oferta/{o['titulo'][:50]}", f"Oferta: {o['titulo']} — {o['empresa'] or ''}. Nivel {o['nivel']}. "
+                                                    f"Requisitos: {', '.join(o['req'])}. Deseables: {', '.join(o['des'])}. {' '.join(o['resumen'])}"))
+    return docs
+
+
+class Indice:
+    """BM25 clásico: suficiente para pocos miles de trozos y no hace falta bajar un modelo de embeddings."""
+    def __init__(self, docs, k1=1.5, b=0.75):
+        self.docs, self.k1, self.b = docs, k1, b
+        self.tf = [Counter(tokens(t)) for _, t in docs]
+        self.largo = [sum(c.values()) for c in self.tf]
+        self.prom = sum(self.largo) / max(len(self.largo), 1)
+        df = Counter(w for c in self.tf for w in c)
+        n = len(docs)
+        self.idf = {w: math.log(1 + (n - d + 0.5) / (d + 0.5)) for w, d in df.items()}
+
+    def buscar(self, consulta, k=5, prefijo=None):
+        q = tokens(consulta); res = []
+        for i, c in enumerate(self.tf):
+            if prefijo and not self.docs[i][0].startswith(prefijo): continue
+            s = sum(self.idf.get(w, 0) * c[w] * (self.k1 + 1) / (c[w] + self.k1 * (1 - self.b + self.b * self.largo[i] / self.prom))
+                    for w in q if w in c)
+            if s > 0: res.append((s, i))
+        return [self.docs[i] for _, i in sorted(res, reverse=True)[:k]]
+
+
+def contexto(indice, consulta, k=5, prefijo=None, max_chars=3500):
+    out, total = [], 0
+    for fuente, texto in indice.buscar(consulta, k, prefijo):
+        if total + len(texto) > max_chars: break
+        out.append(f"[{fuente}]\n{texto}"); total += len(texto)
+    return "\n\n---\n\n".join(out)
+
+
+# ─────────────── datos reales: ofertas, embudo, CV ───────────────
+def _db():
+    if not OFERTAS_DB.exists(): return None
+    c = sqlite3.connect(f"file:{OFERTAS_DB}?mode=ro", uri=True); c.row_factory = sqlite3.Row
+    return c
+
+
+def ofertas(dias=60, area=None):
+    c = _db()
+    if not c: return []
+    desde = dt.datetime.now().timestamp() - dias * 86400; out = []
+    for r in c.execute("select * from oferta where publicada >= ? and nivel in (0,1,2,3)", (desde,)):
+        o = dict(r); o["req"] = json.loads(o["req"] or "[]"); o["des"] = json.loads(o["des"] or "[]")
+        o["resumen"] = json.loads(o["resumen"] or "[]")
+        if area and not re.search(AREA_RX[area], o["titulo"], re.I): continue
+        out.append(o)
+    return out
+
+
+def demanda(area=None, n=15):
+    """Las tecnologías más pedidas a Junior/Semi Senior en ofertas reales (requisito cuenta 1, deseable 0,5)."""
+    cnt = Counter()
+    for o in ofertas(90, area):
+        for t in o["req"]: cnt[t] += 1
+        for t in o["des"]: cnt[t] += 0.5
+    return cnt.most_common(n)
+
+
+def embudo():
+    c = _db()
+    vacio = dict(enviados=0, semana=0, contactos=0, tecnicas=0, ofertas=0)
+    if not c: return vacio
+    try:
+        filas = [dict(r) for r in c.execute("select etapa, enviado from postulacion where etapa >= 1")]
+    except sqlite3.OperationalError:
+        return vacio
+    hoy = dt.date.today()
+    return dict(enviados=len(filas), contactos=sum(f["etapa"] >= 2 for f in filas), tecnicas=sum(f["etapa"] >= 3 for f in filas),
+                ofertas=sum(f["etapa"] >= 4 for f in filas),
+                semana=sum((hoy - dt.date.fromisoformat(f["enviado"])).days < 7 for f in filas if f["enviado"]))
+
+
+def leer_cv(f):
+    if f.suffix.lower() in (".md", ".txt"): return f.read_text(errors="ignore")
+    if f.suffix.lower() == ".pdf":
+        r = subprocess.run(["pdftotext", "-layout", str(f), "-"], capture_output=True, text=True)
+        return r.stdout if r.returncode == 0 else ""
+    return ""
+
+
+SINONIMOS = {"Node.js/TypeScript": ["node", "typescript"], "Redes (TCP/IP, DNS, VPN)": ["redes", "tcp/ip", "dns", "vpn", "networking"],
+             "Debian/Ubuntu": ["debian", "ubuntu"], "Rocky/CentOS/Alma": ["rocky", "centos", "alma"], "CI/CD": ["ci/cd", "pipeline", "jenkins", "github actions", "gitlab"],
+             "Testing/TDD/BDD": ["tdd", "bdd", "testing", "tests"], "Nginx/Apache": ["nginx", "apache"], "Seguridad (ISO 27001, SIEM)": ["siem", "iso 27001", "wazuh"],
+             "Blockchain/Web3": ["blockchain", "web3", "ethereum"], "Sistemas distribuidos": ["distribuid", "distributed"]}
+
+
+def cobertura_ats(cv, area):
+    """Cuántas de las palabras clave que pide el mercado aparecen literalmente en el CV (así filtra un ATS)."""
+    t = cv.lower(); tiene, falta = [], []
+    for tec, peso in demanda(area, 20):
+        claves = SINONIMOS.get(tec, [tec.lower()])
+        (tiene if any(k in t for k in claves) else falta).append((tec, peso))
+    return tiene, falta
+
+
+def chequeo_formato(cv):
+    t = cv.lower(); avisos = []
+    if not re.search(r"[\w.+-]+@[\w-]+\.\w+", cv): avisos.append("No encuentro un email de contacto.")
+    if "linkedin" not in t: avisos.append("Falta el link a LinkedIn.")
+    if "github" not in t: avisos.append("Falta el link a GitHub (para vos es clave: ahí están tus proyectos).")
+    for sec, rx in (("Experiencia / Proyectos", r"experiencia|experience|proyectos|projects"), ("Habilidades / Skills", r"habilidades|skills|tecnolog"),
+                    ("Educación", r"educaci|education|formaci")):
+        if not re.search(rx, t): avisos.append(f"No encuentro la sección «{sec}» con un título estándar (los ATS buscan esos nombres).")
+    palabras = len(cv.split())
+    if palabras > 900: avisos.append(f"Tiene {palabras} palabras: para 1–3 años conviene 1 página (~450–650).")
+    if palabras < 200: avisos.append(f"Tiene {palabras} palabras: muy corto, no le da al ATS de dónde sacar palabras clave.")
+    if not re.search(r"\d+\s*%|\d+\s*(servidores|usuarios|equipos|hosts|vms|nodos|tickets|horas|servers|users)", t):
+        avisos.append("No hay logros con números (ej.: «automaticé el backup de 12 servidores», «bajé 40 % los tickets»).")
+    return avisos
+
+
+# ─────────────── modos ───────────────
+def guardar(modo, mensajes):
+    SESIONES.mkdir(parents=True, exist_ok=True)
+    f = SESIONES / f"{dt.datetime.now():%Y-%m-%d_%H%M}-{modo}.json"
+    f.write_text(json.dumps([m for m in mensajes if m["role"] != "system"], ensure_ascii=False, indent=1))
+    print(f"{G}  Sesión guardada: {f}{R}")
+
+
+def area_arg(defecto="sysadmin"):
+    if "-a" in sys.argv:
+        a = sys.argv[sys.argv.index("-a") + 1].lower()
+        if a in AREAS: return a
+        sys.exit(f"  Área desconocida. Opciones: {', '.join(AREAS)}")
+    return defecto
+
+
+def banco(nombre):
+    """Las preguntas (viñetas) del banco del área, sin las pistas entre paréntesis."""
+    f = PREGUNTAS / f"{nombre}.md"
+    return [re.sub(r"\s*\(.*?\)\s*$", "", l[2:]).strip() for l in f.read_text().splitlines() if l.startswith("- ")] if f.exists() else []
+
+
+def puntaje_de(texto):
+    m = re.search(r"puntaje\D{0,15}([1-5])\s*(?:/\s*5)?", texto, re.I)
+    return int(m.group(1)) if m else None
+
+
+def entrevista(tipo, area=None):
+    """El código elige las preguntas (del banco del área, al azar, sin repetir); el LLM solo evalúa cada respuesta.
+    Con un modelo de 3B esto es mucho más confiable que pedirle que conduzca toda la entrevista."""
+    import random
+    modelo = modelo_disponible(); idx = Indice(documentos())
+    nombre = "recruiter" if tipo == "recruiter" else {"noc": "noc"}.get(area, area)
+    preguntas = banco(nombre); random.shuffle(preguntas)
+    if not preguntas: sys.exit(f"  No hay banco de preguntas para «{nombre}» en {PREGUNTAS}")
+    reales = ofertas(30, area if tipo == "tecnica" else None)[:4]
+    pide = "; ".join(f"{o['titulo']} ({', '.join(o['req'][:5])})" for o in reales) or "sin datos"
+    rol = "recruiter de IT" if tipo == "recruiter" else f"entrevistador técnico Senior de {area}"
+    sistema = f"""Sos un {rol}. Evaluás UNA respuesta de una candidata a puestos Junior/Semi Senior.
+Formato EXACTO (corto):
+Puntaje: N/5 · Nivel: Junior | Semi Senior | Senior
+✔ Bien: (1 línea)
+✘ Faltó para el nivel siguiente: (1–3 viñetas concretas)
+💡 Respuesta de Senior: (3–5 líneas; sin inventar experiencia de ella, usá [tu ejemplo])
+🔧 Para practicar: (un comando, lab o concepto)
+Si la respuesta está vacía o es «no sé», puntaje 1 y enseñale la respuesta.
+No repitas bloques. Solo comandos y herramientas que existan de verdad; si dudás de uno, no lo pongas.
+Ofertas reales a las que se postula: {pide}"""
+    print(f"\n{V}{N}🎤 Simulacro {'RRHH' if tipo == 'recruiter' else 'técnico · ' + area}{R}  "
+          f"{G}(respondé como en una entrevista real; Enter vacío = «no sé»; /fin para terminar){R}")
+    hist, puntajes = [], []
+    for n, q in enumerate(preguntas, 1):
+        print(f"\n{V}{N}Pregunta {n}:{R} {q}")
+        try: resp = input(f"{N}vos ›{R} ").strip()
+        except (EOFError, KeyboardInterrupt): resp = "/fin"
+        if resp in ("/fin", "/salir", "q"): break
+        ref = contexto(idx, q, k=2, prefijo="notas/", max_chars=1500)
+        msgs = [{"role": "system", "content": sistema},
+                {"role": "user", "content": f"PREGUNTA: {q}\nRESPUESTA DE LA CANDIDATA: {resp or 'no sé'}\n\n"
+                                            f"Material de referencia (sus notas; usalo para la respuesta ideal):\n{ref or '—'}"}]
+        print(B, end=""); ev = chat(msgs, modelo, 0.3); print(R, end="")
+        hist += [{"role": "user", "content": f"{q}\n› {resp}"}, {"role": "assistant", "content": ev}]
+        if (pt := puntaje_de(ev)) is not None: puntajes.append(pt)
+    if not hist: return
+    prom = sum(puntajes) / len(puntajes) if puntajes else 0
+    nivel = "Senior" if prom >= 4.5 else "Semi Senior" if prom >= 3.5 else "Junior" if prom >= 2 else "todavía no Junior"
+    print(f"\n{V}{N}📋 Resultado: {prom:.1f}/5 en {len(puntajes)} preguntas → nivel {nivel}{R}")
+    if len(puntajes) < 3:          # con 1–2 respuestas no hay nada que resumir: el modelo chico solo repetiría
+        print(f"{G}  Respondé al menos 3 preguntas para tener el cierre con fortalezas y tarea.{R}")
+        guardar(tipo, hist); return
+    resumen = "\n\n".join(m["content"] for m in hist if m["role"] == "assistant")[-3000:]
+    print(B, end="")
+    chat([{"role": "system", "content": "Hacés el cierre de un simulacro de entrevista: 3 fortalezas, 3 cosas a mejorar y LA tarea para la próxima sesión. "
+                                        "Máximo 8 líneas."}, {"role": "user", "content": f"Promedio {prom:.1f}/5 ({nivel}). Devoluciones:\n{resumen}"}], modelo, 0.3)
+    print(R, end=""); guardar(tipo, hist + [{"role": "assistant", "content": f"Promedio {prom:.1f}/5 · {nivel}"}])
+
+
+def modo_cv():
+    area = area_arg()
+    args = [a for a in sys.argv[2:] if not a.startswith("-") and a not in AREAS]
+    archivos = [Path(args[0])] if args else sorted(CVS.glob("*")) if CVS.exists() else []
+    archivos = [f for f in archivos if f.suffix.lower() in (".md", ".txt", ".pdf")]
+    if not archivos:
+        sys.exit(f"  No encuentro tu CV. Ponelo en {CVS}/ (.pdf, .md o .txt) o pasá la ruta: coach cv mi-cv.pdf -a soporte")
+    cv = leer_cv(archivos[0])
+    tiene, falta = cobertura_ats(cv, area); avisos = chequeo_formato(cv)
+    total = len(tiene) + len(falta); pct = round(100 * len(tiene) / total) if total else 0
+    print(f"\n{V}{N}📄 {archivos[0].name} · área {area}{R}\n")
+    print(f"  Palabras clave del mercado ({total} más pedidas a Jr/SSr en {area}): {N}{len(tiene)}/{total} ({pct} %){R}")
+    print(f"  ✅ {', '.join(t for t, _ in tiene) or '—'}")
+    print(f"  ❌ {', '.join(t for t, _ in falta) or '—'}")
+    for a in avisos: print(f"  ⚠️  {a}")
+    print()
+    modelo = modelo_disponible()
+    sistema = """Sos una especialista en CVs de IT y sistemas ATS. Revisás el CV de una candidata Junior/Semi Senior.
+NUNCA inventes experiencia, empresas, fechas ni logros: si sugerís un logro, dejalo como plantilla con [completar].
+Respondé en español rioplatense, en este orden: 1) veredicto en una línea; 2) las 5 correcciones más importantes, concretas
+(qué línea cambiar y por qué); 3) cómo reescribir el resumen/perfil en 3 líneas para el área pedida; 4) qué palabras clave
+faltantes podría sumar HONESTAMENTE (solo si ya las sabe o las está estudiando); 5) una frase para destacarse."""
+    datos = (f"Área objetivo: {area}\nCobertura ATS: {len(tiene)}/{total}\nPresentes: {', '.join(t for t, _ in tiene)}\n"
+             f"Faltantes según el mercado: {', '.join(t for t, _ in falta)}\nAvisos de formato: {' | '.join(avisos) or 'ninguno'}\n\nCV:\n{cv[:6000]}")
+    print(B, end=""); r = chat([{"role": "system", "content": sistema}, {"role": "user", "content": datos}], modelo, 0.3); print(R, end="")
+    guardar("cv", [{"role": "user", "content": datos}, {"role": "assistant", "content": r}])
+
+
+def modo_estudio():
+    modelo = modelo_disponible(); idx = Indice(documentos())
+    pend = [l.strip("- ").replace("[ ]", "").strip() for l in (ESTUDIAR.read_text().splitlines() if ESTUDIAR.exists() else []) if "[ ]" in l][:8]
+    dem = ", ".join(f"{t} ({p:g})" for t, p in demanda(None, 12))
+    sistema = """Sos una mentora de carrera en SysAdmin/DevOps. Armás el plan de estudio de HOY: máximo 1 hora, enfocado, sin desviarse.
+Formato: 1) qué estudiar y por qué (citá la demanda real); 2) 3 pasos concretos con comandos o recursos; 3) un mini lab para su homelab;
+4) cómo contarlo en una entrevista en 2 frases. Español rioplatense, breve. Elegí UN solo tema."""
+    datos = f"Pendientes de su roadmap: {pend or 'sin roadmap'}\nLo más pedido a Jr/SSr (ofertas reales, 90 días): {dem}\n\nSus notas relacionadas:\n" + \
+            contexto(idx, " ".join(pend[:3]) or dem, k=3, prefijo="notas/", max_chars=2500)
+    print(f"\n{V}{N}📚 Qué estudiar hoy{R}\n"); print(B, end="")
+    chat([{"role": "system", "content": sistema}, {"role": "user", "content": datos}], modelo, 0.4); print(R, end="")
+
+
+def modo_animo():
+    modelo = modelo_disponible(); e = embudo()
+    print(f"\n{V}{N}💪 Cómo vas{R}  enviados {e['enviados']} (esta semana {e['semana']}) → contactos {e['contactos']} → técnicas {e['tecnicas']} → ofertas {e['ofertas']}\n")
+    sistema = """Sos una coach de búsqueda laboral: honesta, cálida, sin frases vacías ni positividad tóxica.
+Le hablás A ELLA en segunda persona («mandaste», «te contactaron»), nunca en primera persona.
+Con los números reales de su búsqueda: 1) cómo va en una línea (comparala con lo normal: 2–5 % de contacto por CV);
+2) qué hizo bien esta semana; 3) UNA acción concreta para hoy (menos de 30 minutos); 4) una frase corta para seguir.
+Si no hay datos, explicale que marque los estados en la planilla. Español rioplatense, máximo 8 líneas."""
+    datos = (f"Números de su búsqueda: CVs enviados en total {e['enviados']}, esta semana {e['semana']}, la contactaron {e['contactos']} veces, "
+             f"entrevistas técnicas {e['tecnicas']}, ofertas {e['ofertas']}.")
+    if not e["enviados"]:      # sin datos el LLM solo puede inventar: mejor un mensaje fijo y útil
+        print("  Todavía no marcaste postulaciones, así que no puedo decirte cómo venís.\n"
+              "  Hoy: mandá 1 CV de las ofertas de Telegram y marcalo con «ofertas estado <🏷️> enviado» (o en la planilla).\n"
+              "  Con 2 semanas de datos te digo si el problema es el CV, a qué apuntás o el ritmo."); return
+    print(B, end=""); chat([{"role": "system", "content": sistema}, {"role": "user", "content": datos}], modelo, 0.4); print(R, end="")
+
+
+def modo_chat():
+    modelo = modelo_disponible(); idx = Indice(documentos())
+    sistema = """Sos «coach», asistente personal de una candidata a puestos IT Junior/Semi Senior (SysAdmin, soporte, NOC, DevOps, seguridad).
+Respondés con el CONTEXTO que se te da (sus notas, roadmaps, ofertas reales, CV) y lo citás entre corchetes, ej. [notas/SysAdmin/Linux].
+Si el contexto no alcanza, decilo. Nunca inventes datos de su experiencia. Español rioplatense, concreto, sin relleno."""
+    msgs = [{"role": "system", "content": sistema}]
+    print(f"\n{V}{N}💬 Coach{R}  {G}(/fin para salir){R}\n")
+    while True:
+        try: q = input(f"{N}vos ›{R} ").strip()
+        except (EOFError, KeyboardInterrupt): q = "/fin"
+        if q in ("/fin", "/salir", "q", ""):
+            if len(msgs) > 1: guardar("chat", msgs)
+            return
+        msgs.append({"role": "user", "content": f"CONTEXTO:\n{contexto(idx, q)}\n\nPREGUNTA: {q}"})
+        print(B, end=""); msgs.append({"role": "assistant", "content": chat(msgs, modelo)}); print(R)
+        if len(msgs) > 9: msgs = msgs[:1] + msgs[-6:]      # memoria corta: el contexto de 4096 tokens no da para más
+
+
+def crear():
+    r = subprocess.run(["ollama", "create", MODELO, "-f", str(AQUI / "Modelfile")])
+    print("  ✓ modelo «coach» creado: probalo con «coach chat»" if r.returncode == 0 else "  ✗ falló ollama create")
+
+
+def indexar():
+    docs = documentos(); c = Counter(f.split("/")[0] for f, _ in docs)
+    print(f"  {len(docs)} trozos: " + ", ".join(f"{k} {n}" for k, n in c.most_common()))
+    if len(sys.argv) > 2:
+        for f, t in Indice(docs).buscar(" ".join(sys.argv[2:])): print(f"\n  [{f}] {t[:200]}…")
+
+
+def menu():
+    ops = [("cv", "📄 Revisar mi CV (ATS)"), ("recruiter", "🎤 Simulacro con RRHH"), ("tecnica", "🛠️ Simulacro técnico"),
+           ("estudio", "📚 Qué estudiar hoy"), ("animo", "💪 Cómo vengo"), ("chat", "💬 Preguntar algo")]
+    print(f"\n{V}{N}  🧑‍🏫 Coach{R}\n")
+    for i, (_, t) in enumerate(ops, 1): print(f"  {i}. {t}")
+    try: e = input("\n  › ").strip()
+    except (EOFError, KeyboardInterrupt): return
+    if not e.isdigit() or not 1 <= int(e) <= len(ops): return
+    cmd = ops[int(e) - 1][0]
+    if cmd in ("tecnica", "cv"):
+        print("  Área: " + " · ".join(f"{i}. {a}" for i, a in enumerate(AREAS, 1)))
+        a = input("  › ").strip(); sys.argv += ["-a", AREAS[int(a) - 1] if a.isdigit() and 1 <= int(a) <= len(AREAS) else "sysadmin"]
+    MODOS[cmd]()
+
+
+MODOS = {"cv": modo_cv, "recruiter": lambda: entrevista("recruiter"), "tecnica": lambda: entrevista("tecnica", area_arg()),
+         "estudio": modo_estudio, "animo": modo_animo, "chat": modo_chat, "crear": crear, "indexar": indexar}
+
+if __name__ == "__main__":
+    cmd = sys.argv[1] if len(sys.argv) > 1 else None
+    if cmd in ("-h", "--help", "ayuda"): print(__doc__)
+    elif cmd is None: menu()
+    elif cmd in MODOS: MODOS[cmd]()
+    else: print(__doc__)
