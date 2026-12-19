@@ -27,7 +27,7 @@ Revisa el CV como un ATS contra las ofertas reales del mercado y simula entrevis
 |---|---|---|---|
 | `coach cv [archivo] -a área` | Revisión ATS | Cobertura de palabras clave contra las 20 tecnologías más pedidas a Jr/SSr en ofertas reales del área. Chequea formato: contacto, secciones estándar, largo y logros con números. | Veredicto, las 5 correcciones principales, un perfil reescrito y qué sumar sin mentir |
 | `coach recruiter` | Simulacro de RRHH | Banco de preguntas, tus notas de preparación y las ofertas a las que te postulás (RAG) | Pregunta por pregunta: puntaje de 1 a 5, qué faltó, una respuesta mejorada y un resumen final |
-| `coach tecnica -a área` | Simulacro técnico | Lo mismo, por área: `sysadmin`, `soporte`, `noc`, `devops`, `seguridad`, `nicho` | Troubleshooting, escenarios de guardia, conceptos |
+| `coach tecnica -a área` | Simulacro técnico | El código elige preguntas del banco del área (`sysadmin`, `devops`, `ai`, `soporte`, `noc`, `seguridad`, `nicho`) y calcula el promedio y el nivel | Evalúa cada respuesta como un mentor exigente: puntaje, nivel Jr/SSr/Sr, qué falta y la respuesta de un Senior |
 | `coach estudio` | Qué estudiar hoy | Pendientes del roadmap y demanda real del mercado | Un tema, 3 pasos, un mini lab y cómo contarlo en una entrevista |
 | `coach animo` | Cómo venís | Embudo real: enviados → contactos → técnicas → ofertas | Diagnóstico honesto y una acción para hoy |
 | `coach chat` | Preguntas libres | RAG sobre todo lo anterior | Respuesta que cita sus fuentes |
